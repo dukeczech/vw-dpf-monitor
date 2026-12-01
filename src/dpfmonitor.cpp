@@ -31,17 +31,14 @@ Every::Timer beepAction(30000, false);
 Every::Toggle statusAction(1000);
 
 void idle();
+bool uploadAtBoot();
 
 enum DeviceState {
     INIT,
-    CLIENT_MODE,
     AP_MODE
 };
 
 DeviceState wifiState = INIT;
-unsigned long wifiStartTime = 0;
-const unsigned long WIFI_DURATION = 10000;  // In milliseconds
-bool wifiConnectedOnce = false;
 
 // Restart the device when the main loop is stuck longer than this (e.g. a hung OBD/BLE
 // communication). Long enough for the slowest legitimate blocking call (BLE connect).
@@ -174,7 +171,13 @@ void setup() {
 
     idle();
 
-    if (Buttons::isPressedDown()) {
+    const bool apPage = Buttons::isPressedDown();
+
+    // Send the data via MQTT before Bluetooth starts: Wi-Fi and Bluetooth share one radio
+    // and an active OBD connection makes the Wi-Fi scan and connection unreliable
+    uploadAtBoot();
+
+    if (apPage) {
 #if TEST_MODE != 1
         // Disable measure action
         measureAction.disable();
@@ -200,10 +203,11 @@ void setup() {
 #endif
     }
 
-    // Start with Wi-Fi mode
-    wifiState = CLIENT_MODE;
+    // The MQTT upload is done, start the AP with the web server
+    wifiState = AP_MODE;
 
-    Display::display();
+    // Keep the upload result message on the screen, the next measurement clears it
+    if (state != MessageShown) Display::display();
 
     // Watch the main loop; after a reset an interrupted regeneration is finished by Regeneration::recover()
     esp_task_wdt_init(LOOP_WDT_TIMEOUT_S, true);
@@ -259,6 +263,55 @@ void showUploadResult(const bool ok, const String& detail) {
     state = MessageShown;
     measureAction.reset(1000, false);
     Display::setDirty();
+}
+
+// Connect to the configured Wi-Fi and send the discovery, the last values and the log file
+// via MQTT. Called once at boot before Bluetooth starts. Returns true if the broker confirmed it.
+bool uploadAtBoot() {
+    if (wificfg.ssid.isEmpty()) {
+        Serial.println(F("Wi-Fi client not configured, skipping MQTT upload"));
+        return false;
+    }
+
+    // The scan can miss the network now and then, try twice
+    bool available = false;
+    for (int attempt = 0; attempt < 2 && !available; attempt++) {
+        available = WifiClient::isWifiAvailable(wificfg.ssid);
+    }
+    if (!available) {
+        // Not at home, nothing to report on the display
+        Serial.printf("Wi-Fi %s not found, skipping MQTT upload\n", wificfg.ssid.c_str());
+        return false;
+    }
+
+    WifiClient::init(wificfg.ssid, wificfg.password);
+    if (!WifiClient::isConnected()) {
+        showUploadResult(false, "Wi-Fi");
+        return false;
+    }
+
+    Serial.println(F("Wi-Fi connected, sending MQTT data"));
+    Display::lock();
+    updateWifiStatus();
+    Display::unlock();
+
+    if (!MQTTClient::connect()) {
+        Serial.println(F("MQTT server unavailable"));
+        showUploadResult(false, "MQTT broker");
+        return false;
+    }
+
+    // Discovery + last values + whole log file, confirmed by the broker
+    const bool sent = MQTTClient::sendLogFile(Measurements::MEASUREMENTS_LOG);
+    MQTTClient::disconnect();
+
+    if (sent) {
+        const uint32_t lines = Storage::countLines(Measurements::MEASUREMENTS_LOG);
+        showUploadResult(true, String(lines > 0 ? lines - 1 : 0) + " rows");
+    } else {
+        showUploadResult(false, "Not confirmed");
+    }
+    return sent;
 }
 
 void idle() {
@@ -335,62 +388,8 @@ void loop() {
     }
 
     // Handle the wifi
+    // (the MQTT upload in the Wi-Fi client mode is done in setup before Bluetooth starts)
     switch (wifiState) {
-        case CLIENT_MODE:
-            if (!wifiConnectedOnce) {
-                // Try to connect
-                if (!wificfg.ssid.isEmpty() && WifiClient::isWifiAvailable(wificfg.ssid)) {
-                    WifiClient::init(wificfg.ssid, wificfg.password);
-
-                    if (!WifiClient::isConnected()) {
-                        showUploadResult(false, "Wi-Fi");
-                    } else {
-                        wifiConnectedOnce = true;
-                        wifiStartTime = millis();  // Start a timer
-
-                        Serial.println(F("Wi-Fi connected, sending MQTT data"));
-                        if(!MQTTClient::connect()) {
-                            Serial.println(F("MQTT server unavailable"));
-                            showUploadResult(false, "MQTT broker");
-                            break;
-                        }
-
-                        // Update the status bar
-                        updateWifiStatus();
-
-                        // Discovery + last values + whole log file, confirmed by the broker
-                        const bool sent = MQTTClient::sendLogFile(Measurements::MEASUREMENTS_LOG);
-                        if (sent) {
-                            const uint32_t lines = Storage::countLines(Measurements::MEASUREMENTS_LOG);
-                            showUploadResult(true, String(lines > 0 ? lines - 1 : 0) + " rows");
-                        } else {
-                            showUploadResult(false, "Not confirmed");
-                        }
-                        if (sent) {
-                            // Data delivered, go straight to AP
-                            MQTTClient::disconnect();
-                            wifiState = AP_MODE;
-                            break;
-                        }
-                    }
-                } else {
-                    // Wi-Fi not available, go straight to AP
-                    wifiState = AP_MODE;
-                    break;
-                }
-            } else {
-                // Already connected once, just handle the MQTT loop
-                MQTTClient::loop();
-
-                // Check if WIFI_DURATION interval passed
-                if (millis() - wifiStartTime >= WIFI_DURATION) {
-                    MQTTClient::disconnect();
-
-                    Serial.printf("Switching to AP mode after %d ms\n", WIFI_DURATION);
-                    wifiState = AP_MODE;
-                }
-            }
-            break;
         case AP_MODE:
             // Setup AP mode once
             static bool apInitialized = false;
